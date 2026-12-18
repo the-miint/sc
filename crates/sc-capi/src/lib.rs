@@ -38,7 +38,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 
 use sc_core::{
-    ncv, FeatureMatrix, ModelBundle, NcvResult, OofPredictions, RandomForest, ShapValuesFlat, Task,
+    ncv, ncv_with_folds, CvFolds, FeatureMatrix, ModelBundle, NcvResult, OofPredictions,
+    RandomForest, ShapValuesFlat, Task,
 };
 
 // ---------------------------------------------------------------------------
@@ -147,6 +148,17 @@ pub struct sc_max_samples_t {
     pub fraction: f64,
 }
 
+/// Per-class sample weights for a classifier (sklearn's `class_weight`).
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum sc_class_weight_t {
+    /// Every sample weighs 1 (sklearn `None`).
+    SC_CLASS_WEIGHT_NONE = 0,
+    /// `n_samples / (n_classes * n_class_samples)`, so each class carries the
+    /// same total weight (sklearn `"balanced"`). A regressor rejects it.
+    SC_CLASS_WEIGHT_BALANCED = 1,
+}
+
 /// The consolidated RandomForest workflow parameters (design §5). Carries the
 /// per-tree + ensemble hyperparameters, the mandatory `random_state`, and the
 /// workflow flags that select plain-fit / RFECV / tuning.
@@ -174,6 +186,8 @@ pub struct sc_rf_params_t {
     pub cv: i64,
     /// Per-call thread hint (currently advisory; the context owns the pool).
     pub n_threads: i32,
+    /// Per-class sample weights (zero-initialized: `SC_CLASS_WEIGHT_NONE`).
+    pub class_weight: sc_class_weight_t,
 }
 
 /// A COO feature table (rows = samples, cols = features). `rows`/`cols` are
@@ -718,6 +732,70 @@ pub unsafe extern "C" fn sc_cross_validate(
     out_result: *mut sc_cv_result_t,
 ) -> sc_status_t {
     guard(ctx, || {
+        cross_validate_impl(
+            ctx,
+            table,
+            targets,
+            targets_schema,
+            params,
+            None,
+            out_result,
+        )
+    })
+}
+
+/// [`sc_cross_validate`] over caller-chosen folds: `fold_ids[i]` (one per sample,
+/// `n_fold_ids` of them) is the fold sample `i` is held out in. Folds are
+/// numbered `0..k` with every number used, `k >= 2`; `params.cv` is ignored.
+/// Use it for folds the built-in stratification cannot make, such as folds that
+/// keep each subject's samples together. Errors (`SC_ERR_INVALID_INPUT`): a
+/// count other than the sample count, a negative id, or a fold with no samples.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sc_cross_validate_folds(
+    ctx: *mut sc_context_t,
+    table: *const sc_coo_table_t,
+    targets: *const FFI_ArrowArray,
+    targets_schema: *const FFI_ArrowSchema,
+    params: *const sc_rf_params_t,
+    fold_ids: *const i64,
+    n_fold_ids: i64,
+    out_result: *mut sc_cv_result_t,
+) -> sc_status_t {
+    guard(ctx, || {
+        if fold_ids.is_null() {
+            return Err(ApiError::null("fold_ids"));
+        }
+        let n = usize::try_from(n_fold_ids).map_err(|_| {
+            ApiError::new(
+                SC_ERR_INVALID_INPUT,
+                format!("n_fold_ids {n_fold_ids} is negative"),
+            )
+        })?;
+        let ids = std::slice::from_raw_parts(fold_ids, n);
+        cross_validate_impl(
+            ctx,
+            table,
+            targets,
+            targets_schema,
+            params,
+            Some(ids),
+            out_result,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn cross_validate_impl(
+    ctx: *mut sc_context_t,
+    table: *const sc_coo_table_t,
+    targets: *const FFI_ArrowArray,
+    targets_schema: *const FFI_ArrowSchema,
+    params: *const sc_rf_params_t,
+    fold_ids: Option<&[i64]>,
+    out_result: *mut sc_cv_result_t,
+) -> Result<(), ApiError> {
+    {
         let ctx = req_ref(ctx, "ctx")?;
         let table = req_ref(table, "table")?;
         let targets = req_ref(targets, "targets")?;
@@ -751,10 +829,42 @@ pub unsafe extern "C" fn sc_cross_validate(
         let x = import_matrix(table)?;
         let np = convert::ncv_params(params, is_classification);
         let seed = params.random_state;
-        let result = run_in_pool(ctx, || ncv(&x, &y, &np, seed))?;
+        let result = match fold_ids {
+            None => run_in_pool(ctx, || ncv(&x, &y, &np, seed))?,
+            Some(ids) => {
+                let folds = folds_from_ids(ids, x.n_samples())?;
+                run_in_pool(ctx, || ncv_with_folds(&x, &y, &np, &folds, seed))?
+            }
+        };
         write_cv_result(&result, out_result)?;
         Ok(())
-    })
+    }
+}
+
+/// Bucket per-sample fold ids into [`CvFolds`], naming what is wrong with them.
+fn folds_from_ids(ids: &[i64], n_samples: usize) -> Result<CvFolds, ApiError> {
+    let invalid = |m: String| ApiError::new(SC_ERR_INVALID_INPUT, m);
+    if ids.len() != n_samples {
+        return Err(invalid(format!(
+            "cross_validate: {} fold ids for {n_samples} samples",
+            ids.len()
+        )));
+    }
+    let ids: Vec<usize> = ids
+        .iter()
+        .map(|&f| usize::try_from(f))
+        .collect::<Result<_, _>>()
+        .map_err(|_| invalid("cross_validate: a fold id is negative".into()))?;
+    let k = ids.iter().max().map_or(0, |&m| m + 1);
+    // a fold id at or past n_samples leaves a fold empty; reject it before
+    // CvFolds allocates k buckets, which for a huge id aborts the process
+    if k > n_samples {
+        return Err(invalid(format!(
+            "cross_validate: fold id {} is not below the {n_samples} samples",
+            k - 1
+        )));
+    }
+    Ok(CvFolds::from_fold_ids(&ids, k)?)
 }
 
 /// Fill every field of an (uninitialized) `sc_cv_result_t` with empty/released

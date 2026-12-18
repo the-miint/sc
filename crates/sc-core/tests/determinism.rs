@@ -20,9 +20,9 @@ use sc_core::{
     RandomForest, RandomForestParams, RfeStep, RfecvParams, Targets, Task, TestSize, TreeParams,
     TuningParams,
 };
-// Only the `parallel`-gated invariance test names `Tree` (via `sequential_forest`).
+// Only the `parallel`-gated invariance test (`sequential_forest`) names these.
 #[cfg(feature = "parallel")]
-use sc_core::Tree;
+use sc_core::{grow_weighted, Tree};
 
 #[test]
 fn tree_seed_is_deterministic() {
@@ -243,7 +243,9 @@ fn forest_golden_data() -> (FeatureMatrix, Targets) {
 /// A random forest built by an independent, plainly-sequential per-tree loop
 /// (no `indexed_map`, no rayon) — the reference the parallel `fit` must match
 /// byte-for-byte. Uses only public API: the same per-tree seed derivation,
-/// bootstrap draw, and `grow` that `fit` uses internally. Only the
+/// bootstrap draw, and weighted grow on the drawn rows that `fit` uses
+/// internally (fit resolves fractional `min_samples_*` against all rows; this
+/// against the drawn ones, so it matches for count-valued ones). Only the
 /// `parallel`-gated invariance test uses it, so it is gated to match (else it is
 /// dead code under `--no-default-features`).
 #[cfg(feature = "parallel")]
@@ -258,16 +260,24 @@ fn sequential_forest(
     let trees: Vec<Tree> = (0..p.n_estimators)
         .map(|i| {
             let mut rng = DetRng::for_tree(master_seed, i as u64);
-            let sample: Vec<usize> = if p.bootstrap {
-                (0..n_boot)
-                    .map(|_| rng.uniform_u64(n as u64) as usize)
-                    .collect()
-            } else {
-                (0..n).collect()
-            };
-            let xb = x.select_rows(&sample);
-            let yb = y.select(&sample);
-            grow(&xb, &yb, &p.tree, &mut rng).unwrap()
+            if !p.bootstrap {
+                return grow(x, y, &p.tree, &mut rng).unwrap();
+            }
+            // the rows drawn at least once, in order, weighted by their draw counts
+            let mut counts = vec![0u32; n];
+            for _ in 0..n_boot {
+                counts[rng.uniform_u64(n as u64) as usize] += 1;
+            }
+            let rows: Vec<usize> = (0..n).filter(|&r| counts[r] > 0).collect();
+            let w: Vec<f64> = rows.iter().map(|&r| f64::from(counts[r])).collect();
+            grow_weighted(
+                &x.select_rows(&rows),
+                &y.select(&rows),
+                Some(&w),
+                &p.tree,
+                &mut rng,
+            )
+            .unwrap()
         })
         .collect();
     let classes = y.classes().map(|c| c.to_vec());

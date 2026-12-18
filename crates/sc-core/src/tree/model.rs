@@ -352,36 +352,36 @@ impl Tree {
     // struct-of-arrays in one shot (no per-node reassembly). Kept `pub(crate)`
     // and `persist`-gated: the public surface stays the per-node accessors +
     // `from_sklearn`, and they'd be dead code without the feature.
-    #[cfg(feature = "persist")]
+    #[cfg(any(feature = "persist", test))]
     pub(crate) fn children_left_slice(&self) -> &[i32] {
         &self.children_left
     }
-    #[cfg(feature = "persist")]
+    #[cfg(any(feature = "persist", test))]
     pub(crate) fn children_right_slice(&self) -> &[i32] {
         &self.children_right
     }
-    #[cfg(feature = "persist")]
+    #[cfg(any(feature = "persist", test))]
     pub(crate) fn feature_slice(&self) -> &[i32] {
         &self.feature
     }
-    #[cfg(feature = "persist")]
+    #[cfg(any(feature = "persist", test))]
     pub(crate) fn threshold_slice(&self) -> &[f64] {
         &self.threshold
     }
     /// The flattened `n_nodes * value_stride` value array.
-    #[cfg(feature = "persist")]
+    #[cfg(any(feature = "persist", test))]
     pub(crate) fn value_slice(&self) -> &[f64] {
         &self.value
     }
-    #[cfg(feature = "persist")]
+    #[cfg(any(feature = "persist", test))]
     pub(crate) fn impurity_slice(&self) -> &[f64] {
         &self.impurity
     }
-    #[cfg(feature = "persist")]
+    #[cfg(any(feature = "persist", test))]
     pub(crate) fn n_node_samples_slice(&self) -> &[u64] {
         &self.n_node_samples
     }
-    #[cfg(feature = "persist")]
+    #[cfg(any(feature = "persist", test))]
     pub(crate) fn weighted_n_node_samples_slice(&self) -> &[f64] {
         &self.weighted_n_node_samples
     }
@@ -398,7 +398,7 @@ impl Tree {
     /// Route one already-densified feature row to its leaf node id. The shared
     /// traversal: left when [`goes_left`](Self::goes_left) holds. `row` must have
     /// length `n_features`.
-    fn descend(&self, row: &[f64]) -> usize {
+    pub(crate) fn descend(&self, row: &[f64]) -> usize {
         let mut node = 0usize;
         while self.children_left[node] != -1 {
             let f = self.feature[node] as usize;
@@ -570,13 +570,13 @@ fn argmax_first(v: &[f64]) -> usize {
 /// reads features that appear in an internal node. For the wide, sparse tables
 /// this crate targets, restricting the bucketing to the tree's referenced
 /// features would drop `apply` from `O(nnz(table))` to `O(nnz(used columns))`.
-struct RowView {
+pub(crate) struct RowView {
     by_row: Vec<Vec<(usize, f64)>>,
     scratch: Vec<f64>,
 }
 
 impl RowView {
-    fn new(x: &FeatureMatrix) -> Self {
+    pub(crate) fn new(x: &FeatureMatrix) -> Self {
         let mut by_row = vec![Vec::new(); x.n_samples()];
         for f in 0..x.n_features() {
             for (r, v) in x.column(f) {
@@ -590,16 +590,21 @@ impl RowView {
     }
 
     fn leaf_of(&mut self, tree: &Tree, sample: usize) -> usize {
+        self.with_row(sample, |row| tree.descend(row))
+    }
+
+    /// `f` of `sample`'s dense feature row.
+    pub(crate) fn with_row<R>(&mut self, sample: usize, f: impl FnOnce(&[f64]) -> R) -> R {
         // Disjoint field borrows: `by_row` (shared) + `scratch` (mut).
         let row = &self.by_row[sample];
         for &(f, v) in row {
             self.scratch[f] = v;
         }
-        let leaf = tree.descend(&self.scratch);
+        let out = f(&self.scratch);
         for &(f, _) in row {
             self.scratch[f] = 0.0;
         }
-        leaf
+        out
     }
 }
 

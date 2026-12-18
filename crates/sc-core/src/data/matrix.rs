@@ -101,6 +101,14 @@ impl FeatureMatrix {
             .zip(self.values[s..e].iter().copied())
     }
 
+    /// One feature column's stored rows (strictly ascending) and their values.
+    ///
+    /// Panics if `feature >= n_features`.
+    pub(crate) fn column_parts(&self, feature: usize) -> (&[usize], &[f64]) {
+        let (s, e) = (self.col_ptr[feature], self.col_ptr[feature + 1]);
+        (&self.row_idx[s..e], &self.values[s..e])
+    }
+
     /// Materialize the sample-row subset `idx` as a new matrix whose rows are
     /// remapped to `0..idx.len()` in the order given (feature columns
     /// unchanged). This is the bridge that turns a [`crate::Split`] /
@@ -120,16 +128,24 @@ impl FeatureMatrix {
             );
             positions[old].push(new_pos);
         }
-        let mut triples = Vec::new();
+        // Column by column: a stored (row, column) entry is unique, and each
+        // copy of it lands at a distinct new position, so sorting one column's
+        // copies by position is all the CSC needs (nothing to sum).
+        let mut col_ptr = vec![0usize; self.n_features + 1];
+        let mut row_idx = Vec::new();
+        let mut values = Vec::new();
+        let mut column: Vec<(usize, f64)> = Vec::new();
         for c in 0..self.n_features {
+            column.clear();
             for k in self.col_ptr[c]..self.col_ptr[c + 1] {
                 let v = self.values[k];
-                for &new_pos in &positions[self.row_idx[k]] {
-                    triples.push((c, new_pos, v));
-                }
+                column.extend(positions[self.row_idx[k]].iter().map(|&p| (p, v)));
             }
+            column.sort_unstable_by_key(|&(p, _)| p);
+            row_idx.extend(column.iter().map(|&(p, _)| p));
+            values.extend(column.iter().map(|&(_, v)| v));
+            col_ptr[c + 1] = row_idx.len();
         }
-        let (col_ptr, row_idx, values) = build_csc(self.n_features, triples);
         FeatureMatrix {
             n_samples: idx.len(),
             n_features: self.n_features,
@@ -173,8 +189,7 @@ impl FeatureMatrix {
 }
 
 /// Assemble CSC arrays from `(col, row, val)` triples: sort by `(col, row)`, sum
-/// duplicate `(col, row)` pairs, and build the column pointers. Shared by
-/// `from_coo` and `select_rows`.
+/// duplicate `(col, row)` pairs, and build the column pointers (`from_coo`).
 fn build_csc(
     n_features: usize,
     mut triples: Vec<(usize, usize, f64)>,
@@ -258,6 +273,48 @@ mod tests {
         assert_eq!(sub.n_samples(), 2);
         assert_eq!(sub.n_features(), 2);
         assert_eq!(dense(&sub), vec![vec![0.0, 4.0], vec![0.0, 2.0]]);
+    }
+
+    #[test]
+    fn select_rows_matches_a_dense_gather() {
+        let mut rng = crate::rng::DetRng::from_seed(5);
+        for _ in 0..200 {
+            let n = 1 + rng.uniform_u64(12) as usize;
+            let m = 1 + rng.uniform_u64(6) as usize;
+            let (mut rows, mut cols, mut vals) = (vec![], vec![], vec![]);
+            for r in 0..n {
+                for c in 0..m {
+                    if rng.uniform_u64(3) == 0 {
+                        rows.push(r as i64);
+                        cols.push(c as i64);
+                        vals.push(rng.uniform_u64(5) as f64 - 1.0); // explicit zeros too
+                    }
+                }
+            }
+            let x = FeatureMatrix::from_coo(n, m, &rows, &cols, &vals).unwrap();
+            let idx: Vec<usize> = (0..rng.uniform_u64(2 * n as u64) as usize)
+                .map(|_| rng.uniform_u64(n as u64) as usize)
+                .collect();
+            let got = x.select_rows(&idx);
+            let (mut r2, mut c2, mut v2) = (vec![], vec![], vec![]);
+            for (new, &old) in idx.iter().enumerate() {
+                for c in 0..m {
+                    for (r, v) in x.column(c) {
+                        if r == old {
+                            r2.push(new as i64);
+                            c2.push(c as i64);
+                            v2.push(v);
+                        }
+                    }
+                }
+            }
+            if idx.is_empty() {
+                assert_eq!(got.nnz(), 0);
+                continue;
+            }
+            let want = FeatureMatrix::from_coo(idx.len(), m, &r2, &c2, &v2).unwrap();
+            assert_eq!(got, want);
+        }
     }
 
     #[test]

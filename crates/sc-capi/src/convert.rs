@@ -7,13 +7,14 @@
 //! `as`: on wasm32 `usize` is 32 bits, and `as` wraps.
 
 use sc_core::{
-    rf_classifier_grid, rf_regressor_grid, Criterion, MaxFeatures, MaxSamples, MinSamples,
-    NcvParams, RandomForestParams, RfeStep, RfecvParams, TreeParams, TuningParams,
+    rf_classifier_grid, rf_regressor_grid, ClassWeight, Criterion, MaxFeatures, MaxSamples,
+    MinSamples, NcvParams, RandomForestParams, RfeStep, RfecvParams, TreeParams, TuningParams,
 };
 
 use crate::{
-    sc_criterion_t, sc_max_features_kind_t, sc_max_features_t, sc_max_samples_kind_t,
-    sc_max_samples_t, sc_min_samples_kind_t, sc_min_samples_t, sc_rf_params_t,
+    sc_class_weight_t, sc_criterion_t, sc_max_features_kind_t, sc_max_features_t,
+    sc_max_samples_kind_t, sc_max_samples_t, sc_min_samples_kind_t, sc_min_samples_t,
+    sc_rf_params_t,
 };
 
 /// A non-negative count from the C ABI as a `T` (`usize` in use), saturating at
@@ -113,6 +114,10 @@ pub(crate) fn rf_params(p: &sc_rf_params_t) -> RandomForestParams {
         n_estimators: u64::try_from(p.n_estimators).map_or(0, |n| count(n, usize::MAX)),
         bootstrap: p.bootstrap,
         max_samples: max_samples(&p.max_samples),
+        class_weight: match p.class_weight {
+            sc_class_weight_t::SC_CLASS_WEIGHT_NONE => ClassWeight::None,
+            sc_class_weight_t::SC_CLASS_WEIGHT_BALANCED => ClassWeight::Balanced,
+        },
     }
 }
 

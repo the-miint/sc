@@ -12,7 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Criterion, MaxFeatures, MaxSamples, MinSamples, RandomForestParams, TreeParams};
+use crate::{
+    ClassWeight, Criterion, MaxFeatures, MaxSamples, MinSamples, RandomForestParams, TreeParams,
+};
 
 /// Which estimator the payload holds (redundant with `Task` but stored
 /// explicitly per design, and cheap to inspect without decoding the trees).
@@ -68,6 +70,21 @@ pub(crate) struct ParamsWire {
     pub n_estimators: usize,
     pub bootstrap: bool,
     pub max_samples: MaxSamplesWire,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum ClassWeightWire {
+    None,
+    Balanced,
+}
+
+/// What format 2 adds, encoded after format 1's [`Payload`]: the fields format 1
+/// has no room for. Written only when one differs from its format-1 meaning
+/// (a `class_weight`), so a model without one stays a format-1 buffer that
+/// older readers load.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ExtensionV2 {
+    pub class_weight: ClassWeightWire,
 }
 
 /// One tree's struct-of-arrays (compact native widths). `value` is flattened
@@ -223,6 +240,7 @@ impl From<&RandomForestParams> for ParamsWire {
         }
     }
 }
+/// Format 1's params; [`ExtensionV2`] carries the rest (`class_weight` None here).
 impl From<ParamsWire> for RandomForestParams {
     fn from(w: ParamsWire) -> Self {
         RandomForestParams {
@@ -230,6 +248,24 @@ impl From<ParamsWire> for RandomForestParams {
             n_estimators: w.n_estimators,
             bootstrap: w.bootstrap,
             max_samples: w.max_samples.into(),
+            class_weight: ClassWeight::None,
+        }
+    }
+}
+
+impl From<ClassWeight> for ClassWeightWire {
+    fn from(c: ClassWeight) -> Self {
+        match c {
+            ClassWeight::None => ClassWeightWire::None,
+            ClassWeight::Balanced => ClassWeightWire::Balanced,
+        }
+    }
+}
+impl From<ClassWeightWire> for ClassWeight {
+    fn from(c: ClassWeightWire) -> Self {
+        match c {
+            ClassWeightWire::None => ClassWeight::None,
+            ClassWeightWire::Balanced => ClassWeight::Balanced,
         }
     }
 }

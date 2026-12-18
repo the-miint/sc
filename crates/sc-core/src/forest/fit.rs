@@ -13,11 +13,11 @@
 use crate::data::{FeatureMatrix, Targets};
 use crate::exec::try_indexed_map;
 use crate::rng::DetRng;
-use crate::tree::{grow, Task, Tree};
+use crate::tree::{grow_rows, grow_weighted, Task, Tree};
 use crate::{Error, Result};
 
 use super::model::RandomForest;
-use super::params::RandomForestParams;
+use super::params::{ClassWeight, RandomForestParams};
 
 impl RandomForest {
     /// Fit a forest to `x`/`y` under `params`, seeding all randomness from
@@ -61,13 +61,17 @@ impl RandomForest {
         params.validate(is_classification)?;
         let n_boot = params.resolve_n_bootstrap(n)?;
         let n_features = x.n_features();
+        let weights = match params.class_weight {
+            ClassWeight::None => None,
+            ClassWeight::Balanced => balanced_sample_weights(y),
+        };
 
         // The closure is pure (captures only shared refs + Copy scalars), so it
         // is Send+Sync and `try_indexed_map` returns trees in 0..n_estimators
         // order regardless of the thread count. Its fallible reservation turns
         // an unallocatable `n_estimators` into this error instead of an abort.
         let built: Vec<Result<Tree>> = try_indexed_map(params.n_estimators, |i| {
-            build_tree(x, y, params, master_seed, i, n_boot)
+            build_tree(x, y, weights.as_deref(), params, master_seed, i, n_boot)
         })
         .map_err(|e| {
             Error::InvalidInput(format!(
@@ -80,12 +84,37 @@ impl RandomForest {
     }
 }
 
+/// sklearn's `compute_sample_weight("balanced", y)`: each sample weighs
+/// `n / (k · n_c)`, with `k` the classes `y` holds samples of and `n_c` its
+/// class's count. `None` for numeric targets.
+pub(crate) fn balanced_sample_weights(y: &Targets) -> Option<Vec<f64>> {
+    let (codes, n_classes) = match y {
+        Targets::Categorical { codes, classes } => (codes, classes.len()),
+        Targets::Numeric(_) => return None,
+    };
+    let mut count = vec![0usize; n_classes];
+    for &c in codes {
+        count[c] += 1;
+    }
+    let present = count.iter().filter(|&&c| c > 0).count();
+    let n = codes.len() as f64;
+    Some(
+        codes
+            .iter()
+            .map(|&c| n / (present * count[c]) as f64)
+            .collect(),
+    )
+}
+
 /// Grow tree `i`: draw its bootstrap sample and grow it, both from one per-tree
 /// [`DetRng`]. Pure in its inputs (no shared mutable state), which is what makes
-/// [`RandomForest::fit`] thread-count invariant.
+/// [`RandomForest::fit`] thread-count invariant. As sklearn does, the tree
+/// grows on the rows drawn at least once, each weighted by its draw count
+/// times its weight in `weights` (one per row of `x`).
 fn build_tree(
     x: &FeatureMatrix,
     y: &Targets,
+    weights: Option<&[f64]>,
     params: &RandomForestParams,
     master_seed: u64,
     i: usize,
@@ -94,17 +123,22 @@ fn build_tree(
     let n = x.n_samples();
     let mut rng = DetRng::for_tree(master_seed, i as u64);
     let tree = if params.bootstrap {
-        // Draw n_boot row indices with replacement, then grow on that resample.
-        // The same rng subsequently drives grow's per-node feature subsampling.
-        let sample: Vec<usize> = (0..n_boot)
-            .map(|_| rng.uniform_u64(n as u64) as usize)
+        // Draw n_boot row indices with replacement; the same rng subsequently
+        // drives grow's per-node feature subsampling.
+        let mut counts = vec![0u32; n];
+        for _ in 0..n_boot {
+            counts[rng.uniform_u64(n as u64) as usize] += 1;
+        }
+        let rows: Vec<usize> = (0..n).filter(|&r| counts[r] > 0).collect();
+        let w: Vec<f64> = counts
+            .iter()
+            .enumerate()
+            .map(|(r, &c)| f64::from(c) * weights.map_or(1.0, |w| w[r]))
             .collect();
-        let xb = x.select_rows(&sample);
-        let yb = y.select(&sample);
-        grow(&xb, &yb, &params.tree, &mut rng)?
+        grow_rows(x, y, Some(&w), rows, &params.tree, &mut rng)?
     } else {
         // No resampling: grow on all rows in order (no RNG consumed for sampling).
-        grow(x, y, &params.tree, &mut rng)?
+        grow_weighted(x, y, weights, &params.tree, &mut rng)?
     };
     check_loadable(&tree, i)?;
     Ok(tree)
@@ -144,7 +178,7 @@ fn check_loadable(tree: &Tree, i: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forest::params::MaxSamples;
+    use crate::forest::params::{ClassWeight, MaxSamples};
     use crate::tree::MaxFeatures;
 
     fn dense(rows: &[&[f64]]) -> FeatureMatrix {
@@ -313,5 +347,64 @@ mod tests {
                 other => panic!("n_estimators={n}: expected InvalidInput, got {other:?}"),
             }
         }
+    }
+
+    /// `class_weight = Balanced` gives every class the same total weight: a stump
+    /// on all rows predicts each class with equal probability however unequal
+    /// the classes are.
+    #[test]
+    fn balanced_class_weight_equalizes_the_classes() {
+        let x = dense(&[&[0.0], &[1.0], &[2.0], &[3.0], &[4.0], &[5.0], &[6.0]]);
+        let y = Targets::categorical(&["a", "a", "a", "a", "b", "b", "c"]).unwrap();
+        let mut p = RandomForestParams::classifier_defaults();
+        p.n_estimators = 2;
+        p.bootstrap = false;
+        p.tree.max_depth = Some(0);
+        p.class_weight = ClassWeight::Balanced;
+        let forest = RandomForest::fit(&x, &y, &p, 3).unwrap();
+        let root = forest.tree(0).value(0);
+        for v in root {
+            assert!((v - 1.0 / 3.0).abs() < 1e-15, "{root:?}");
+        }
+        assert!((forest.tree(0).weighted_n_node_samples_slice()[0] - 7.0).abs() < 1e-12);
+        // unweighted, the root is the class shares
+        p.class_weight = ClassWeight::None;
+        let forest = RandomForest::fit(&x, &y, &p, 3).unwrap();
+        assert_eq!(forest.tree(0).value(0), &[4.0 / 7.0, 2.0 / 7.0, 1.0 / 7.0]);
+    }
+
+    /// With equal class sizes every balanced weight is exactly 1, so the forest is
+    /// the unweighted one, bootstrap and all.
+    #[test]
+    fn balanced_class_weight_on_equal_classes_is_unweighted() {
+        let (x, y) = separable();
+        let mut p = RandomForestParams::classifier_defaults();
+        p.n_estimators = 6;
+        let plain = RandomForest::fit(&x, &y, &p, 9).unwrap();
+        p.class_weight = ClassWeight::Balanced;
+        assert_eq!(RandomForest::fit(&x, &y, &p, 9).unwrap(), plain);
+    }
+
+    /// The weights count only the classes the training targets hold (sklearn
+    /// fits a fold on the classes it sees); a class with no samples weighs nothing.
+    #[test]
+    fn balanced_weights_skip_absent_classes() {
+        let all = Targets::categorical(&["a", "b", "c", "a"]).unwrap();
+        let y = all.select(&[0, 3, 1]); // a, a, b; c absent
+        assert_eq!(balanced_sample_weights(&y).unwrap(), vec![0.75, 0.75, 1.5]);
+        assert!(balanced_sample_weights(&Targets::numeric(&[1.0]).unwrap()).is_none());
+    }
+
+    #[test]
+    fn balanced_class_weight_is_for_classifiers() {
+        let x = dense(&[&[0.0], &[1.0]]);
+        let y = Targets::numeric(&[1.0, 2.0]).unwrap();
+        let mut p = RandomForestParams::regressor_defaults();
+        p.class_weight = ClassWeight::Balanced;
+        let err = RandomForest::fit(&x, &y, &p, 0).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(m) if m.contains("class_weight")),
+            "{err:?}"
+        );
     }
 }

@@ -22,6 +22,18 @@ pub enum MaxSamples {
     Fraction(f64),
 }
 
+/// sklearn's `class_weight` for a classifier forest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClassWeight {
+    /// Every sample weighs 1 (sklearn `None`).
+    #[default]
+    None,
+    /// `n_samples / (n_classes · n_class_samples)` over the training targets, so
+    /// every class carries the same total weight (sklearn `"balanced"`). Each
+    /// bootstrap row keeps its sample's weight.
+    Balanced,
+}
+
 /// Hyperparameters for [`RandomForest::fit`](crate::RandomForest::fit).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RandomForestParams {
@@ -34,6 +46,8 @@ pub struct RandomForestParams {
     pub bootstrap: bool,
     /// Bootstrap sample size when `bootstrap` is on (ignored otherwise).
     pub max_samples: MaxSamples,
+    /// Per-class sample weights (classifier only; sklearn default `None`).
+    pub class_weight: ClassWeight,
 }
 
 impl RandomForestParams {
@@ -48,6 +62,7 @@ impl RandomForestParams {
             n_estimators: 100,
             bootstrap: true,
             max_samples: MaxSamples::All,
+            class_weight: ClassWeight::None,
         }
     }
 
@@ -59,20 +74,26 @@ impl RandomForestParams {
             n_estimators: 100,
             bootstrap: true,
             max_samples: MaxSamples::All,
+            class_weight: ClassWeight::None,
         }
     }
 
     /// Validate the per-tree params for the task and the ensemble fields.
     ///
     /// Errors (`InvalidInput`): anything [`TreeParams::validate`] rejects;
-    /// `n_estimators < 1`; a `MaxSamples::Count(0)`; or a `MaxSamples::Fraction`
-    /// outside `(0, 1]`. Rejecting `Count(0)` here is load-bearing: an unchecked
+    /// `n_estimators < 1`; a `MaxSamples::Count(0)`; a `MaxSamples::Fraction`
+    /// outside `(0, 1]`; or a `class_weight` on a regressor. Rejecting `Count(0)` here is load-bearing: an unchecked
     /// zero would resolve to a zero-sample bootstrap and panic deep inside
     /// `grow`'s `resolve` instead of returning this `Err`.
     pub fn validate(&self, is_classification: bool) -> Result<()> {
         self.tree.validate(is_classification)?;
         if self.n_estimators < 1 {
             return Err(Error::InvalidInput("n_estimators must be >= 1".into()));
+        }
+        if !is_classification && self.class_weight != ClassWeight::None {
+            return Err(Error::InvalidInput(
+                "class_weight applies to a classifier only".into(),
+            ));
         }
         match self.max_samples {
             MaxSamples::Count(0) => {

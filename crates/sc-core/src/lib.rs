@@ -39,7 +39,7 @@ pub mod tuning;
 pub use data::{FeatureMatrix, Targets};
 pub use error::{Error, Result};
 pub use exec::{indexed_map, try_indexed_map};
-pub use forest::{MaxSamples, RandomForest, RandomForestParams};
+pub use forest::{ClassWeight, MaxSamples, RandomForest, RandomForestParams};
 pub use ncv::{ncv, ncv_with_folds, NcvParams, NcvResult, OofPredictions};
 pub use partition::{k_fold, stratified_k_fold, train_test_split, CvFolds, Split, TestSize};
 #[cfg(feature = "persist")]
@@ -48,7 +48,7 @@ pub use rfe::{rfecv, RfeStep, RfecvParams, RfecvResult};
 pub use rng::{tree_seed, DetRng};
 pub use shap::{ShapValues, ShapValuesFlat};
 pub use tree::criterion::{entropy, gini, variance};
-pub use tree::{grow, Criterion, MaxFeatures, MinSamples, Task, Tree, TreeParams};
+pub use tree::{grow, grow_weighted, Criterion, MaxFeatures, MinSamples, Task, Tree, TreeParams};
 #[cfg(feature = "persist")]
 pub use tuning::fit_tuned;
 pub use tuning::{

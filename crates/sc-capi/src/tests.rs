@@ -123,6 +123,7 @@ fn base_params(seed: u64) -> sc_rf_params_t {
         parameter_tuning: false,
         cv: 5,
         n_threads: 0,
+        class_weight: sc_class_weight_t::SC_CLASS_WEIGHT_NONE,
     }
 }
 
@@ -1016,6 +1017,121 @@ fn context_with_dedicated_pool() {
         assert_eq!(pooled, direct_labels);
 
         sc_model_free(model);
+        sc_context_free(ctx);
+    }
+}
+
+/// `class_weight` through the C API is sc-core's `ClassWeight::Balanced`: the same
+/// model bytes as the direct fit under the same seed, kept through serialization.
+#[test]
+fn balanced_class_weight_matches_direct() {
+    let (ns, nf, r, c, v) = dense_coo(&[
+        &[0.0, 1.0],
+        &[1.0, 0.0],
+        &[2.0, 3.0],
+        &[3.0, 1.0],
+        &[4.0, 4.0],
+        &[5.0, 2.0],
+        &[6.0, 6.0],
+    ]);
+    let labels = ["a", "a", "a", "a", "a", "b", "b"];
+    let x = FeatureMatrix::from_coo(ns as usize, nf as usize, &r, &c, &v).unwrap();
+    let y = Targets::categorical(&labels).unwrap();
+    let mut p = RandomForestParams::classifier_defaults();
+    p.n_estimators = 8;
+    p.class_weight = sc_core::ClassWeight::Balanced;
+    let direct = sc_core::ModelBundle {
+        forest: RandomForest::fit(&x, &y, &p, 5).unwrap(),
+        params: Some(p),
+        feature_ids: None,
+        rfe_selection: None,
+    };
+    unsafe {
+        let ctx = new_ctx();
+        let table = make_table(ns, nf, r, c, v);
+        let (t, ts) = ffi_utf8(&labels);
+        let mut params = base_params(5);
+        params.class_weight = sc_class_weight_t::SC_CLASS_WEIGHT_BALANCED;
+        let mut model: *mut sc_model_t = std::ptr::null_mut();
+        assert_eq!(
+            sc_fit_classifier(ctx, &table, &t, &ts, &params, &mut model),
+            SC_OK
+        );
+        assert_eq!((*model).bundle, direct);
+        let (mut ptr, mut len) = (std::ptr::null_mut(), 0usize);
+        assert_eq!(sc_model_serialize(model, &mut ptr, &mut len), SC_OK);
+        let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+        sc_buffer_free(ptr, len);
+        assert_eq!(sc_core::ModelBundle::from_bytes(&bytes).unwrap(), direct);
+        sc_model_free(model);
+
+        // a regressor refuses it
+        let (rt, rts) = ffi_f64(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let table = make_table(ns, nf, vec![0], vec![0], vec![1.0]);
+        params.criterion = sc_criterion_t::SC_CRITERION_SQUARED_ERROR;
+        let mut model: *mut sc_model_t = std::ptr::null_mut();
+        assert_eq!(
+            sc_fit_regressor(ctx, &table, &rt, &rts, &params, &mut model),
+            SC_ERR_INVALID_INPUT
+        );
+        sc_context_free(ctx);
+    }
+}
+
+/// `sc_cross_validate_folds` holds out the given folds: the same result as
+/// sc-core's `ncv_with_folds` on them, and clear errors for bad fold ids.
+#[test]
+fn cross_validate_folds_matches_direct() {
+    let (ns, nf, r, c, v, labels) = balanced8();
+    let ids: [i64; 8] = [0, 1, 2, 0, 1, 2, 0, 1];
+    let x = FeatureMatrix::from_coo(ns as usize, nf as usize, &r, &c, &v).unwrap();
+    let y = Targets::categorical(&labels).unwrap();
+    let mut np = sc_core::NcvParams::classifier_defaults();
+    np.forest.n_estimators = 8;
+    let folds = sc_core::CvFolds::from_fold_ids(&ids.map(|i| i as usize), 3).unwrap();
+    let direct = sc_core::ncv_with_folds(&x, &y, &np, &folds, 11).unwrap();
+    unsafe {
+        let ctx = new_ctx();
+        let params = base_params(11);
+        let run = |fold_ids: &[i64]| {
+            let table = make_table(ns, nf, r.clone(), c.clone(), v.clone());
+            let (t, ts) = ffi_utf8(&labels);
+            let mut result = MaybeUninit::<sc_cv_result_t>::uninit();
+            let status = sc_cross_validate_folds(
+                ctx,
+                &table,
+                &t,
+                &ts,
+                &params,
+                fold_ids.as_ptr(),
+                fold_ids.len() as i64,
+                result.as_mut_ptr(),
+            );
+            (status, result.assume_init())
+        };
+        let (status, result) = run(&ids);
+        assert_eq!(status, SC_OK);
+        assert_eq!(result.fold_scores.len(), 3);
+        assert_eq!(result.mean_score, direct.mean_score);
+        assert_eq!(result.std_score, direct.std_score);
+        drop(result);
+        for (bad, what) in [
+            (&[0i64, 1, 0, 1][..], "fold ids for"),
+            (&[0, 1, -1, 0, 1, 0, 1, 0][..], "negative"),
+            (&[0, 2, 0, 2, 0, 2, 0, 2][..], "fold"),
+            // checked before the folds are bucketed: 2^40 empty folds would
+            // abort on allocation
+            (
+                &[0, 1, 0, 1, 0, 1, 0, 1 << 40][..],
+                "not below the 8 samples",
+            ),
+        ] {
+            let (status, result) = run(bad);
+            assert_eq!(status, SC_ERR_INVALID_INPUT, "{bad:?}");
+            drop(result);
+            let msg = std::ffi::CStr::from_ptr(sc_context_last_error(ctx)).to_string_lossy();
+            assert!(msg.contains(what), "{bad:?}: {msg}");
+        }
         sc_context_free(ctx);
     }
 }

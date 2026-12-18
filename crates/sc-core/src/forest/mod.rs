@@ -23,4 +23,4 @@ mod model;
 mod params;
 
 pub use model::RandomForest;
-pub use params::{MaxSamples, RandomForestParams};
+pub use params::{ClassWeight, MaxSamples, RandomForestParams};

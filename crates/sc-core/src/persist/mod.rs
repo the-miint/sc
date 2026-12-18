@@ -6,6 +6,7 @@
 //!
 //! ```text
 //! MAGIC (4 bytes) ++ FORMAT_VERSION (u32 LE) ++ postcard(Payload)
+//! [++ postcard(ExtensionV2), format 2 only]
 //! ```
 //!
 //! The magic + version sit as raw bytes *outside* postcard so the version guard
@@ -20,15 +21,19 @@
 
 mod wire;
 
-use wire::{KindWire, Payload, TreeWire};
+use wire::{ExtensionV2, KindWire, Payload, TreeWire};
 
-use crate::{Error, RandomForest, RandomForestParams, Result, Task, Tree};
+use crate::{ClassWeight, Error, RandomForest, RandomForestParams, Result, Task, Tree};
 
 /// Magic prefix identifying an `sc` model buffer ("SC Random Forest").
 const MAGIC: [u8; 4] = *b"SCRF";
 /// On-disk format version. Bump only on an intentional wire-format change; the
 /// golden fixture in `tests/persist.rs` is the tripwire for accidental drift.
 const FORMAT_VERSION: u32 = 1;
+/// Format 1 followed by an [`wire::ExtensionV2`]: written only for a model whose
+/// params format 1 cannot describe (a `class_weight`), so every other model is
+/// still a format-1 buffer. This build reads both.
+const FORMAT_VERSION_2: u32 = 2;
 
 /// A persistable model: a trained [`RandomForest`] plus the optional metadata the
 /// envelope records (hyperparameters, feature names, and — from M6 — the
@@ -137,11 +142,21 @@ fn serialize_with_semver(
         rfe_selection: rfe_selection.map(<[usize]>::to_vec),
         trees,
     };
-    let body = postcard::to_allocvec(&payload)
+    let mut body = postcard::to_allocvec(&payload)
         .expect("postcard serialization of a valid model is infallible");
+    let class_weight = params.map_or(ClassWeight::None, |p| p.class_weight);
+    let version = if class_weight == ClassWeight::None {
+        FORMAT_VERSION
+    } else {
+        let ext = ExtensionV2 {
+            class_weight: class_weight.into(),
+        };
+        body.extend(postcard::to_allocvec(&ext).expect("postcard serialization is infallible"));
+        FORMAT_VERSION_2
+    };
     let mut out = Vec::with_capacity(8 + body.len());
     out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&body);
     out
 }
@@ -174,23 +189,40 @@ fn deserialize(bytes: &[u8]) -> Result<ModelBundle> {
         ));
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != FORMAT_VERSION {
+    if version != FORMAT_VERSION && version != FORMAT_VERSION_2 {
         return Err(Error::Deserialize(format!(
-            "unsupported format version {version} (this build reads version {FORMAT_VERSION})"
+            "unsupported format version {version} (this build reads versions \
+             {FORMAT_VERSION} and {FORMAT_VERSION_2})"
         )));
     }
     // `take_from_bytes` (not `from_bytes`) so trailing garbage after a valid
     // payload is rejected rather than silently ignored — a buffer with
     // unaccounted bytes is as corrupt as a truncated one.
-    let (payload, rest): (Payload, &[u8]) = postcard::take_from_bytes(&bytes[8..])
+    let (payload, mut rest): (Payload, &[u8]) = postcard::take_from_bytes(&bytes[8..])
         .map_err(|e| Error::Deserialize(format!("corrupt payload: {e}")))?;
+    let mut ext = None;
+    if version == FORMAT_VERSION_2 {
+        let (e, r): (ExtensionV2, &[u8]) = postcard::take_from_bytes(rest)
+            .map_err(|e| Error::Deserialize(format!("corrupt format-2 extension: {e}")))?;
+        ext = Some(e);
+        rest = r;
+    }
     if !rest.is_empty() {
         return Err(Error::Deserialize(format!(
             "{} unexpected trailing byte(s) after payload",
             rest.len()
         )));
     }
-    payload_to_bundle(payload)
+    let mut bundle = payload_to_bundle(payload)?;
+    if let Some(ext) = ext {
+        let Some(params) = bundle.params.as_mut() else {
+            return Err(Error::Deserialize(
+                "format-2 extension on a model without params".into(),
+            ));
+        };
+        params.class_weight = ext.class_weight.into();
+    }
+    Ok(bundle)
 }
 
 /// Rebuild a [`ModelBundle`] from a decoded payload, validating every tree
@@ -324,6 +356,63 @@ mod tests {
         let bundle = ModelBundle::from_bytes(&bytes).unwrap();
         assert_eq!(bundle.forest.n_trees(), 1);
         assert_eq!(bundle.forest.task(), Task::Classification { n_classes: 2 });
+    }
+
+    /// A balanced-class-weight model is format 2 and loads with its weight; the
+    /// same model without one is format 1.
+    #[test]
+    fn class_weight_round_trips_as_format_2() {
+        let mut bundle = ModelBundle::new(
+            ModelBundle::from_bytes(&frame(&stump_payload()))
+                .unwrap()
+                .forest,
+        );
+        let mut params = crate::RandomForestParams::classifier_defaults();
+        params.class_weight = ClassWeight::Balanced;
+        bundle.params = Some(params.clone());
+        let bytes = bundle.to_bytes();
+        assert_eq!(bytes[4..8], FORMAT_VERSION_2.to_le_bytes());
+        assert_eq!(ModelBundle::from_bytes(&bytes).unwrap(), bundle);
+
+        params.class_weight = ClassWeight::None;
+        bundle.params = Some(params);
+        let bytes = bundle.to_bytes();
+        assert_eq!(bytes[4..8], FORMAT_VERSION.to_le_bytes());
+        assert_eq!(ModelBundle::from_bytes(&bytes).unwrap(), bundle);
+    }
+
+    /// Format 2 needs its extension, and nothing after it; format 1 ends at its payload.
+    #[test]
+    fn format_2_extension_is_checked() {
+        let mut v2 = frame(&stump_payload());
+        v2[4..8].copy_from_slice(&FORMAT_VERSION_2.to_le_bytes());
+        // no extension (and no params to hold one)
+        assert!(ModelBundle::from_bytes(&v2)
+            .unwrap_err()
+            .to_string()
+            .contains("format-2 extension"));
+        let ext = postcard::to_allocvec(&ExtensionV2 {
+            class_weight: ClassWeightWire::Balanced,
+        })
+        .unwrap();
+        let mut with_ext = v2.clone();
+        with_ext.extend(&ext);
+        // an extension needs params to apply to
+        assert!(ModelBundle::from_bytes(&with_ext)
+            .unwrap_err()
+            .to_string()
+            .contains("without params"));
+        with_ext.push(0);
+        assert!(ModelBundle::from_bytes(&with_ext)
+            .unwrap_err()
+            .to_string()
+            .contains("trailing"));
+        let mut v1 = frame(&stump_payload());
+        v1.extend(&ext);
+        assert!(ModelBundle::from_bytes(&v1)
+            .unwrap_err()
+            .to_string()
+            .contains("trailing"));
     }
 
     #[test]

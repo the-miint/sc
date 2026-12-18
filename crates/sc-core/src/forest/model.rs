@@ -20,7 +20,7 @@
 //!   note in the M4 plan) — the import fixtures confirm it to 1e-9.
 
 use crate::data::FeatureMatrix;
-use crate::tree::{Task, Tree};
+use crate::tree::{RowView, Task, Tree};
 use crate::{Error, Result};
 
 /// A trained random forest: a non-empty ensemble of [`Tree`]s that all share the
@@ -156,23 +156,25 @@ impl RandomForest {
             Task::Regression => panic!("predict_proba called on a regression forest"),
         };
         self.check_features(x)?;
-        let n_samples = x.n_samples();
-        let mut acc = vec![vec![0.0f64; n_classes]; n_samples];
-        for tree in &self.trees {
-            // Each tree re-checks features and returns the same-shape rows.
-            for (row, contrib) in acc.iter_mut().zip(tree.predict_proba(x)?) {
-                for (a, c) in row.iter_mut().zip(contrib) {
-                    *a += c;
-                }
-            }
-        }
+        // Each sample's row is made dense once and sent down every tree, in
+        // tree order, so each mean sums the same terms in the same order as a
+        // tree-by-tree pass would.
         let inv = 1.0 / self.trees.len() as f64;
-        for row in acc.iter_mut() {
-            for a in row.iter_mut() {
-                *a *= inv;
-            }
-        }
-        Ok(acc)
+        let mut view = RowView::new(x);
+        Ok((0..x.n_samples())
+            .map(|s| {
+                view.with_row(s, |row| {
+                    let mut acc = vec![0.0f64; n_classes];
+                    for tree in &self.trees {
+                        for (a, c) in acc.iter_mut().zip(tree.value(tree.descend(row))) {
+                            *a += c;
+                        }
+                    }
+                    acc.iter_mut().for_each(|a| *a *= inv);
+                    acc
+                })
+            })
+            .collect())
     }
 
     /// Predicted class **index** per sample: `argmax` of the soft-vote mean
@@ -199,17 +201,19 @@ impl RandomForest {
             "predict_values called on a classification forest"
         );
         self.check_features(x)?;
-        let mut acc = vec![0.0f64; x.n_samples()];
-        for tree in &self.trees {
-            for (a, p) in acc.iter_mut().zip(tree.predict_values(x)?) {
-                *a += p;
-            }
-        }
         let inv = 1.0 / self.trees.len() as f64;
-        for a in acc.iter_mut() {
-            *a *= inv;
-        }
-        Ok(acc)
+        let mut view = RowView::new(x);
+        Ok((0..x.n_samples())
+            .map(|s| {
+                view.with_row(s, |row| {
+                    let mut acc = 0.0f64;
+                    for tree in &self.trees {
+                        acc += tree.value(tree.descend(row))[0];
+                    }
+                    acc * inv
+                })
+            })
+            .collect())
     }
 
     /// Mean-decrease-in-impurity feature importances: sum every tree's
@@ -293,6 +297,89 @@ mod tests {
         )
         .unwrap();
         RandomForest::from_trees(vec![a, b], Some(vec!["x".into(), "y".into()])).unwrap()
+    }
+
+    /// The per-tree aggregation predict used before rows were densified once
+    /// per sample for every tree: the reference, to the bit.
+    fn per_tree_proba(f: &RandomForest, x: &FeatureMatrix) -> Vec<Vec<f64>> {
+        let n_classes = f.tree(0).value(0).len();
+        let mut acc = vec![vec![0.0f64; n_classes]; x.n_samples()];
+        for i in 0..f.n_trees() {
+            for (row, contrib) in acc.iter_mut().zip(f.tree(i).predict_proba(x).unwrap()) {
+                for (a, c) in row.iter_mut().zip(contrib) {
+                    *a += c;
+                }
+            }
+        }
+        let inv = 1.0 / f.n_trees() as f64;
+        acc.iter_mut().flatten().for_each(|a| *a *= inv);
+        acc
+    }
+
+    fn per_tree_values(f: &RandomForest, x: &FeatureMatrix) -> Vec<f64> {
+        let mut acc = vec![0.0f64; x.n_samples()];
+        for i in 0..f.n_trees() {
+            for (a, p) in acc.iter_mut().zip(f.tree(i).predict_values(x).unwrap()) {
+                *a += p;
+            }
+        }
+        let inv = 1.0 / f.n_trees() as f64;
+        acc.iter_mut().for_each(|a| *a *= inv);
+        acc
+    }
+
+    #[test]
+    fn predictions_match_the_per_tree_aggregation() {
+        use crate::data::Targets;
+        use crate::forest::RandomForestParams;
+        use crate::rng::DetRng;
+        let mut rng = DetRng::from_seed(3);
+        let (n, m) = (40, 9);
+        let (mut rows, mut cols, mut vals) = (vec![], vec![], vec![]);
+        for r in 0..n {
+            for c in 0..m {
+                if rng.uniform_u64(3) > 0 {
+                    rows.push(r as i64);
+                    cols.push(c as i64);
+                    vals.push(rng.uniform_u64(1000) as f64 / 97.0 - 3.0);
+                }
+            }
+        }
+        let x = FeatureMatrix::from_coo(n, m, &rows, &cols, &vals).unwrap();
+        let labels: Vec<String> = (0..n)
+            .map(|_| ["a", "b", "c"][rng.uniform_u64(3) as usize].to_string())
+            .collect();
+        let y = Targets::categorical(&labels).unwrap();
+        let mut p = RandomForestParams::classifier_defaults();
+        p.n_estimators = 25;
+        let f = RandomForest::fit(&x, &y, &p, 5).unwrap();
+        let bits =
+            |v: &Vec<Vec<f64>>| -> Vec<u64> { v.iter().flatten().map(|a| a.to_bits()).collect() };
+        assert_eq!(
+            bits(&f.predict_proba(&x).unwrap()),
+            bits(&per_tree_proba(&f, &x))
+        );
+
+        let yr = Targets::numeric(
+            &(0..n)
+                .map(|i| (i * i % 17) as f64 / 3.0)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut p = RandomForestParams::regressor_defaults();
+        p.n_estimators = 25;
+        let f = RandomForest::fit(&x, &yr, &p, 5).unwrap();
+        let got: Vec<u64> = f
+            .predict_values(&x)
+            .unwrap()
+            .iter()
+            .map(|a| a.to_bits())
+            .collect();
+        let want: Vec<u64> = per_tree_values(&f, &x)
+            .iter()
+            .map(|a| a.to_bits())
+            .collect();
+        assert_eq!(got, want);
     }
 
     #[test]
